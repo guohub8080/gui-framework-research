@@ -120,6 +120,8 @@ OS 事件(winit) ─► iced_winit 转换 ─► UserInterface.update
 
 分层取向值得点透：core 不依赖 futures，graphics 不依赖 winit，渲染器只在 renderer 一层汇合——"GUI 状态机"（core+runtime+futures）因此可以脱离窗口独立运行，test crate 的 Emulator 正是这样跑无窗口应用的；反过来，把 iced 控件树嵌进别人的 wgpu 程序只需要 renderer 与 widget 两层（integration 示例的路径）。代价是特性剪裁负担：顶层 `iced` 的每个能力都要跨层透传（根 Cargo.toml 的 features 表从 `wgpu-bare` 到 `wayland-decorations` 共 30 余条），按需关闭 image/svg/canvas/qr_code/markdown 等重特性能明显裁剪编译产物。
 
+控件契约本身值得细看（`core/src/widget.rs` 的 `Widget` trait）。trait 的方法里只有 `size`、`layout`、`draw` 三个没有默认实现，其余都带默认：`tag`、`state`、`diff` 管控件在 `Tree` 里保存的状态（默认无状态），`operate` 响应跨控件的 `Operation`，`overlay` 产出浮层，`mouse_interaction` 给鼠标形态；连处理事件的 `update` 也有默认实现，文档注释是 "Processes a runtime [`Event`]." 加一句 "By default, it does nothing."——所以一个最小的自定义控件只需实现三个方法，交互是可选项。`_map` 与 `_boxed` 两个带下划线前缀的方法分别做消息映射与装箱，`iced_widget` 的扩展 trait 在 `map` 与 `boxed` 里转调它们（下划线表示不打算让应用直接调用，这是我的判断）。应用侧的契约是 `program/src/lib.rs` 的 `Program` trait：关联类型五个（State、Message、Theme、Renderer、Executor），必需方法六个（`name`、`settings`、`window`、`boot`、`update`、`view`），`view` 与 `title`、`theme`、`scale_factor` 都按 `window::Id` 分窗；可选方法里有一样少见的 `presets`，返回一组 `Preset`，文档注释是 "A specific boot strategy for a [`Program`]."——带名字的启动策略（初始状态加启动任务），默认是空切片。默认标题由程序名按下划线拆词、逐词首字母大写（a、an、of、in、and 这几个虚词除外）后用空格拼出，再加后缀 ` - Iced`。
+
 ## 渲染与绘制模型
 
 iced 是纯自绘库：不使用任何平台原生控件，所有像素由自己的渲染器产出。渲染器可替换是核心承诺，内置两条路径：
@@ -151,15 +153,15 @@ iced::application(Tour::default, Tour::update, Tour::view)
 
 一次状态变更的传导路径：Message 到达 → `update` 同步修改 State（单线程、独占借用）→ 运行时调用 `view` 得到新 Element 树 → 与 UserInterface 里保留的旧控件树按位置对应复用控件状态（树结构、按键 tag），重新布局并重绘受影响区域。iced 不做控件级 DOM 式 diff：view 每次全量重建控件描述对象（这正是它与 egui 的 immediate 模式共享的"每次重建描述"成本），但布局缓存与 GPU 资源缓存跨帧保留；0.14 的响应式渲染把"要不要重绘"的决定权交给控件（#2662），`lazy` 控件允许按数据指纹跳过子树重建，`UnconditionalRendering` 特性则可退回每事件必绘。从范式上看它是 retained 模式（控件树、布局、缓存都在帧间存活）与"全量 view 重建"的混合体。
 
-并发与线程模型：`update` 本身是同步的，副作用全走两条异步通道。**Task**（0.13 取代旧 Command，`runtime/src/task.rs`）是"一组并发动作"的流式抽象，`#[must_use]` 标注强制把它交还运行时；典型用法 `Task::perform(async_fn, Message::from)`，支持 batch/chain/abort（0.13 可中止 Task，#2496）、`stream` 支持（0.12 #2150）。**Subscription**（`futures/src/subscription.rs`）声明长生命周期事件流，运行时按订阅标识去重执行；内置 `keyboard::listen`、`time::every`/`time::repeat`、`window::resize_events` 等，`Subscription::filter_map`（#2981）等组合子齐全。执行器可插拔：默认 `thread-pool`（原生平台），可选 `tokio`、`smol`，wasm 上是 `wasm-bindgen-futures`。多窗口由 `window::Id` 区分（0.12 #1964），daemon 模式下每个窗口独立 view/update 管线。
+并发与线程模型：`update` 本身是同步的，副作用全走两条异步通道。**Task**（0.13 取代旧 Command，`runtime/src/task.rs`）是"一组并发动作"的流式抽象，`#[must_use]` 标注强制把它交还运行时；典型用法 `Task::perform(async_fn, Message::from)`，支持 batch/chain/abort（0.13 可中止 Task，#2496）、`stream` 支持（0.12 #2150）。**Subscription**（`futures/src/subscription.rs`）声明长生命周期事件流，运行时按订阅标识去重执行；内置 `keyboard::listen`、`time::every`/`time::repeat`、`window::resize_events` 等，`Subscription::filter_map`（#2981）等组合子齐全。内置订阅按源码位置可数：`futures/src/event.rs` 的 `listen`、`listen_with`、`listen_raw` 与 `listen_url`，`futures/src/keyboard.rs` 的 `listen`，各执行器后端各自实现的 `time::every`，`runtime/src/window.rs` 的 `open_events`、`close_events`、`close_requests`、`resize_events`、`frames`，以及 `runtime/src/system.rs` 的 `theme_changes`。任务侧的清单同样能从 `runtime/src/` 数出来：`window.rs` 有 41 个公开函数（2026-12-05 清点；开窗关窗、`resize`、`maximize`/`minimize`、`move_to`、`set_mode`、`toggle_decorations`、`request_user_attention`、`gain_focus`、`set_level`、`show_system_menu`、`set_icon`、`screenshot`、`enable_mouse_passthrough`/`disable_mouse_passthrough`、`monitor_size`、取窗口系统唯一标识的 `raw_id` 等），`clipboard.rs` 的 `read_text`、`read_html`、`read_files`、`read_image` 与 `write`，`font.rs` 的 `load`、`list`、`set_defaults`，`system.rs` 的 `information`，`image.rs` 的 `allocate`（分配光栅位图内存）。窗口自身的 `window::Settings`（`core/src/window/settings.rs`）有 17 个公开字段：size、maximized、fullscreen、position、min_size、max_size、visible、resizable、closeable、minimizable、decorations、transparent、blur、level、icon、platform_specific、exit_on_close_request。执行器可插拔：默认 `thread-pool`（原生平台），可选 `tokio`、`smol`，wasm 上是 `wasm-bindgen-futures`。多窗口由 `window::Id` 区分（0.12 #1964），daemon 模式下每个窗口独立 view/update 管线。
 
-值得单说的还有 `component` 控件（`widget/src/component.rs`）：它允许"把一个 iced 应用当控件嵌入"，自带 State/Event/update/view/listen，形成 Elm 架构的局部封装——文档原话是"A Component allows you to turn iced applications into custom widgets and embed them without cumbersome wiring"。这是大应用拆分状态的最接近官方方案；再往上是 0.13 引入的基于类的主题与函数式样式（见下章）。
+值得单说的还有 `component` 控件（`widget/src/component.rs`）：它允许"把一个 iced 应用当控件嵌入"，自带 State/Event/update/view/listen，形成 Elm 架构的局部封装——文档原话是 "In other words, a [`Component`] allows you to turn `iced` applications into custom widgets and embed them without cumbersome wiring."。这是大应用拆分状态的最接近官方方案；再往上是 0.13 引入的基于类的主题与函数式样式（见下章）。
 
 ## 布局与样式系统
 
 布局是 iced 自带的单遍算法（`core/src/layout.rs`，加上 column/row 等控件的分布逻辑），**不是 flexbox 引擎的移植**：workspace 依赖里没有 Taffy（已核查根 Cargo.toml）。尺寸用 `Length` 表达（Fill 撑满 / Fit 收缩 / 定值），0.12 起泛化为任意像素单位（#1711），0.14 增加了 `Size::ratio`（#2861）。容器类控件：column（可 wrap，#2884）、row、grid（0.14 #2885，带 `grid!` 宏）、stack 叠放、container 对齐与 padding、scrollable 滚动、responsive 感知自身尺寸、pane_grid 动态分格。对齐语义在 0.14 有一次行为修正：布局优先级改为 Shrink 优先于 Fill（#3045），说明布局细节仍在校准期。
 
-样式表达有三层。第一层是内联 builder（`button("+").on_press(...)`、`.width(Fill)`、`.style(|theme| ...)`）；第二层是主题系统：`core/src/theme.rs` 的 `Theme` 枚举内置约 22 个变体（Light/Dark、Dracula、Nord、Solarized Light/Dark、Gruvbox Light/Dark、Catppuccin 四口味、Tokyo Night 三口味、Kanagawa 三口味、Ferra、Moonfly、Nightfly、Oxocarbon 等，源码可数；docs.rs 0.14 文档口径也是 22 个变体加 Custom，见 GPUI Kit 对比文档引用）；每个控件族实现 `Catalog` trait 决定外观（0.13 的"Class-based Theming" #2350），支持闭包式与函数式样式（#2312、#2326），第三方主题可经 `theme::Custom::with_fn` 完全自定义（0.12 #2067）。`Palette` 配色生成在 0.14 重写为 Oklch 色彩空间（#3028）。
+样式表达有三层。第一层是内联 builder（`button("+").on_press(...)`、`.width(Fill)`、`.style(|theme| ...)`）；第二层是主题系统：`core/src/theme.rs` 的 `Theme` 枚举内置 22 个命名变体（Light/Dark、Dracula、Nord、Solarized Light/Dark、Gruvbox Light/Dark、Catppuccin 四口味、Tokyo Night 三口味、Kanagawa 三口味、Ferra、Moonfly、Nightfly、Oxocarbon；2026-12-05 逐一清点，另有 `Custom`；docs.rs 0.14 文档口径也是 22 个变体加 Custom，见 GPUI Kit 对比文档引用）；每个控件族实现 `Catalog` trait 决定外观（0.13 的"Class-based Theming" #2350），支持闭包式与函数式样式（#2312、#2326），第三方主题可经 `theme::Custom::with_fn` 完全自定义（0.12 #2067）。`Palette` 配色生成在 0.14 重写为 Oklch 色彩空间（#3028）。
 
 第三层是系统主题联动：`auto-detect-theme` 特性（0.13 #2343）、`linux-theme-detection` 特性（底层是 mundy 0.2 的 color-scheme 查询，`winit/Cargo.toml`）、0.14 的 SystemThemeChanged 订阅事件（`futures/src/subscription.rs` 的 `Event::SystemThemeChanged(theme::Mode)`）与"System theme reactions"（#3051）；`themer` 控件（0.12 #2209）可以只给子树换主题。没有暗色/亮色以外的"设计令牌"体系，也没有 Tailwind 式类名——样式的表达单位是 Rust 类型与闭包。
 
@@ -195,6 +197,15 @@ iced::application(Tour::default, Tour::update, Tour::view)
 - **table**（`widget/src/table.rs`，0.14 新增）：`table(columns, rows)`，列由 `table::column(header, view_fn)` 声明；起步级 API，无列宽拖拽、无内置虚拟化（GPUI Kit 对比文档结论）。
 - **component**：见第六章。**sensor**：内容进出视野时发消息（源码头注释，可提前预告距离）。
 
+再补一批控件的文档自述，它们多数没有独立章节，但从自述能看出设计取舍：
+
+- **keyed**（`widget/src/keyed.rs`）：这份文档把 Elm 架构的取舍讲得很直白。"Continuity is the feeling of persistence of state."，而在 iced 与 Elm 架构里连续性很棘手，因为每次 `view` 调用都会重建整棵控件树；列表顶部插入一个元素，可能让列表里每个元素都丢失连续性。常规做法靠控件树的静态结构保证连续性，iced 已经这么做了；对结构多变的局部，`keyed` 让应用给出身份提示，"so that they can be compared directly without going deeper"，免去深层比较与回溯。
+- **lazy**：自述是 "A widget that only rebuilds its contents when necessary."，与 keyed 解决的不是同一个问题：lazy 省的是重建，keyed 保的是状态连续。
+- **popover 与 tooltip**：popover 不靠悬停出现、也不自管可见性，`popover` 参数是 `Option`，`Some` 即打开、`None` 即关闭，点击弹层之外经 `on_close` 通知应用；tooltip 默认立即显示，可用 `Tooltip::delay` 调延迟。popover 的辅助函数会自动套一层 `opaque()`。
+- **opaque**：捕获控件范围内的鼠标按键按下，避免事件穿透到下层（主要给 `Stack` 与浮层用），默认只捕获按键，`capture_scroll` 可连滚轮一起捕获。
+- **sticky、pin、float、hover**：粘性停靠（内容滚出可见范围时移进浮层留在视口边缘，到达父容器边缘则停在原位并被裁剪）、按固定坐标钉放、浮动、悬停时在另一个控件之上显示内容。
+- **其余**：`combo_box` 是可搜索的下拉（"Combo boxes display a dropdown list of searchable and selectable options."），`pick_list` 的自述是 "Pick lists display a dropdown list of selectable options."，没有 searchable 字样；`scrollable` 自述 "Scrollables let users navigate an endless amount of content with a scrollbar."；`transition` 是做动画视图的控件（"A widget to make animated views."）；`mouse_area` 只是 "A container for capturing mouse events."；`rule` 画分隔线，`space` 加显式间距。
+
 平台能力：窗口设置丰富——`window::Settings` 含 transparent（#2728）、closeable/minimizable（#2735）、maximized/fullscreen（#2627）、vsync（#2837）、Windows 的 skip_taskbar（0.12）、undecorated_shadow（0.13）、CornerPreference（#3128）、任务式拖拽缩放（#2642）；窗口任务可取尺寸/位置/显示器、请求用户注意、开系统菜单、拖动窗口。剪贴板用 arboard（含主剪贴板与图像剪贴板，`image` 特性）。文件对话框依赖 rfd（workspace 依赖表）。macOS URL 打开事件有订阅（`subscription::Event::PlatformSpecific(MacOS::ReceivedUrl)`）。**仓库内未见菜单栏、系统托盘、通知 API**（已核查 widget 与 runtime 模块清单）；系统信息查询走 `sysinfo` 特性（`system_information` 示例）。wasm 目标要求挂载到 `#iced` 容器（0.13 #2342）。
 
 ### 图片查看、视频播放与音频
@@ -219,6 +230,12 @@ iced::application(Tour::default, Tour::update, Tour::view)
 
 创建项目与入口：`cargo new` 后加依赖即可。三种入口形态见第六章代码；Pocket Guide（`src/lib.rs`）示范了从 `iced::run(update, view)` 三行起步到自定义 State 的渐进路径。`run` 的真实签名（`src/lib.rs` 712 行）接受 `UpdateFn` 与 `ViewFn`，要求 `State: Default`、`Message: Send + MaybeDebug + MaybeClone`。
 
+三种入口的模块注释各说各的定位：`run` 是一步到位的极简入口，`application` 的注释是 "Create and run iced applications step by step."（逐步配置的 builder），`daemon` 是 "Create and run daemons that run in the background."（不依附某个固定窗口的多窗口程序）。`hot` 模块的注释是 "Decorates a [`Program`] with hot reloading support."，并注明只在开启 `hot` 特性时存在。
+
+根 `Cargo.toml` 的特性表是 `default` 加 35 个具名特性（2026-12-05 清点）。按控件开关的 image、svg、canvas、qr_code、markdown 之外，几条值得注意：`wgpu-bare` 的注释是 "Enables the `wgpu` GPU-accelerated renderer with the minimum required features (no backends!)"，括号里强调不带后端；`vello-cpu-multithreading` 给软件渲染器开多线程；`image-without-codecs` 保留 image 控件但不带任何编解码器；`strict-assertions` 用性能换严格断言；`unconditional-rendering` 退回每个运行时事件都重绘；`advanced` 开放 `iced::advanced` 模块（模块注释是 "Leverage advanced concepts like custom widgets."），写自定义控件要用；`sipper` 是对同名第三方库的支持；thread-pool、tokio、smol 三个执行器特性分别把对应的执行器设为原生平台上的 `executor::Default`。
+
+`debug` crate 对外的度量名能看出它量什么：按生命周期分的 boot、update、view、layout、interact、draw，再细到一帧里的 prepare、render、present，另有 tasks_spawned、subscriptions_tracked、layers_rendered 几个计数；`Metadata` 带程序名、主题种子与能否时间旅行，comet 的 `Command` 只有 `RewindTo { message }` 与 `GoLive` 两种。`benches/cpu.rs` 用软件渲染器在 512 × 512、缩放 2.0 的视口上画两段界面（一段纯 ipsum 文本、一段模拟应用的组合控件）。
+
 dev 循环与热重载：0.14 引入热重载（#3000，自述"very experimental"），特性名 `hot`，底层依赖 `cargo-hot-protocol`（根 Cargo.toml；`debug/src/lib.rs` 中 `cargo_hot::subsecond::register_handler(...)` 注册替换函数）——即 Dioxus 系的 cargo hot 机制。另有 `debug` 特性在原生平台按 **F12** 呼出调试浮层（`devtools/src/lib.rs` 的 UI 文本"Press F12 to open debug metrics"，键盘绑定 Named::F12），内含性能指标；`time-travel` 特性（#2910）配合 `devtools/src/time_machine.rs` 的 TimeMachine：记录 Message 序列，`rewind` 时从 `program.boot()` 重放前 N 条消息重建状态；`comet` 是独立调试器程序（`cargo install iced_comet`），devtools 启动时会校验 comet 版本 rev 必须等于 `6f5ba89410d407f5c7b5f5d915804594ba24a92d`（`devtools/src/comet.rs` 的 `COMPATIBLE_REVISION` 常量），beacon crate 是它与应用之间的 TCP 客户端（tokio，命令 `RewindTo`/`GoLive`，`beacon/src/lib.rs`）。
 
 常用配置与环境变量速查：
@@ -233,7 +250,7 @@ dev 循环与热重载：0.14 引入热重载（#3000，自述"very experimental
 | 交叉编译 | `cross` + `Cross.toml`（ghcr.io/iced-rs 的 aarch64/armv7 镜像） | `Cross.toml` |
 | 发布优化 | `[profile.release-opt]`：lto、codegen-units=1、strip debuginfo | 根 Cargo.toml |
 
-文档与学习曲线：官方书在 book.iced.rs（0.13 起才有导论章节，CHANGELOG），docs.rs API 参考带"Pocket Guide"；`src/lib.rs` 免责声明明确说文档"不会手把手教你"，并把"等书写完"作为对受挫者的建议。对新手不算友好，但对熟 Rust 的人，类型签名驱动开发体验良好（同一段免责声明的后半句）。示例即教程：`examples/` 下有 **55 个示例目录**（本地清点），tour/todos/game_of_life/pokedex 等大示例自带图文说明。
+文档与学习曲线：官方书在 book.iced.rs（0.13 起才有导论章节，CHANGELOG），docs.rs API 参考带"Pocket Guide"；`src/lib.rs` 免责声明明确说文档"不会手把手教你"，并把"等书写完"作为对受挫者的建议。对新手不算友好，但对熟 Rust 的人，类型签名驱动开发体验良好（同一段免责声明的后半句）。示例即教程：`examples/` 下有 **55 个示例目录**（本地清点），tour/todos/game_of_life/pokedex 等大示例自带图文说明。示例目录本身就是一份能力清单，从名字能对上本文各章说到的点：`integration`、`custom_widget`、`custom_shader`、`custom_quad`、`multi_window`、`screenshot`、`url_handler`、`websocket`、`exit`、`system_information`、`lazy`、`component`、`table`、`pane_grid`、`markdown`、`svg`、`qr_code`、`toast`、`modal`、`multitouch`、`vectorial_text` 等。
 
 ## 测试体系
 
@@ -256,13 +273,15 @@ for message in ui.into_messages() {
 
 **iced_tester（`tester/`）**：面向应用的端到端工具。自述"Record, edit, and run end-to-end tests for your iced applications"（`tester/src/lib.rs` 首行）；`tester::attach(program)` 把一个带录制浮层的 Program 包起来（源码可见 recorder.rs、icon.rs、combo_box/pick_list 等录制 UI 依赖），开发者按 F12 打开 tester 覆盖层，手工操作应用，工具把交互记录成可回放的指令。
 
-单元测试层面没有官方快照测试设施；`iced_wgpu` 等 crate 自带少量模块测试，`benches/wgpu.rs`、`benches/cpu.rs` 是 criterion 基准（根 Cargo.toml 的 `[[bench]]`）。与对照框架比：egui 有 egui_kittest（基于 AccessKit 的快照/无头测试），GPUI Kit 文档两者都标"Yes"——iced 的优势是"录制 E2E"这种少见的工程化程度，劣势是无官方像素快照。
+这里要更正初稿的一处错误：初稿写"没有官方快照测试设施"，实际上 `iced_test` 自带快照测试，而且发布版 0.14.0 的源码里就已经有了（2026-12-05 按 `0.14.0` 标签取 `test/src/simulator.rs` 核对，`snapshot`、`matches_image`、`matches_hash` 三个函数俱在）。机制是：`Simulator::snapshot` 先按给定主题绘制，再以固定的 2.0 缩放因子调用渲染器的 `screenshot` 得到一帧位图；`Snapshot::matches_image` 把位图与磁盘上的 PNG 解码结果逐字节比较，`matches_hash` 与 SHA-256 哈希文件比较，基线文件不存在时会自动生成并判为通过，文档注释的原话是 "If the PNG image does not exist, it will be created by the [`Snapshot`] for future testing and `true` will be returned."；基线文件名带渲染器后缀（名称加渲染器名），不同渲染器各存各的。`test/src/lib.rs` 的文档在列举 `tap_key`、`typewrite` 之后也写了 "and even perform [_snapshot testing_](Simulator::snapshot)!"。
+
+`Simulator` 的公开方法除 `click` 外还有 `find`、`point_at`、`operate`、`rebuild`（用新的 Element 重建界面并保留 id 不变的控件状态）、`resize`、`tap_key`、`typewrite`、`scroll`、`simulate`（送入一段原始事件序列）、`draw`、`snapshot`、`into_messages` 与 `drain`。选择器除了 `&str`，`selector` crate 还为 `String`、`widget::Id`、`Point` 与闭包实现了 `Selector` trait，匹配结果 `Target` 分 Container、Focusable、Scrollable、TextInput、Text、Custom 六种。另一个容易混淆的类型是 `Emulator`：`Simulator` 只包住一个 view，没有副作用；`Emulator` 跑的是完整程序，文档说它 "runs its program as faithfully as possible to the real thing"，会按 `Program` 的执行器跑订阅与任务，并提醒 "If you want to run a simulation without side effects, use a [`Simulator`](crate::Simulator) instead."。端到端指令 `Instruction` 有文本形态（`parse` 与 `Display` 互逆；断言写作 expect 加带引号的文本，控件 id 写作井号前缀），录制时相邻的移动、按下、抬起可以合并成一次点击，文档提醒合并是有损的。其余事实不变：`iced_wgpu` 等 crate 自带少量模块测试，`benches/wgpu.rs` 与 `benches/cpu.rs` 是 criterion 基准，两者都要求开启 `canvas` 特性（根 Cargo.toml 的 `[[bench]]`）。与对照框架比：egui 有 egui_kittest（基于 AccessKit 的快照/无头测试），GPUI Kit 文档两者都标"Yes"；iced 这边快照测试与录制 E2E 都有官方设施；与 egui_kittest 的差别主要在无障碍这条路径（iced 主线没有无障碍树，见第八章），这是我的判断。
 
 ## 打包、分发与更新
 
 产物形态是普通 Rust 二进制（各平台静态链接），Web 产物是 wasm 模块。**仓库不提供打包、签名、公证、商店上架或自动更新的任何设施**——已核查：workspace 成员中没有 bundler/updater 性质的 crate，CHANGELOG 与 README 均未涉及。这部分完全留给开发者：桌面分发用 cargo-bundle/自建脚本，更新走自建通道。这与 Tauri/Electron 类"全家桶"框架是结构性差异，选型时要预留工程量。
 
-交叉编译是官方投入过的点：`Cross.toml` 配置了 `aarch64-unknown-linux-gnu` 与 `armv7-unknown-linux-gnueabihf` 两个目标，镜像为 ghcr.io/iced-rs/aarch64 与 ghcr.io/armv7；更早的 0.4.0 CHANGELOG 记录了为树莓派优化的 OpenGL 兼容（OpenGL 3.0+/GLES 2.0+）与官方 aarch64/armv7 Docker 镜像。体积方面没有官方数字，唯一可比口径来自 GPUI Kit 对比文档（该方立场见第十六章）：iced Hello World 约 **~11 MB**，egui 约 ~5 MB，Qt 约 ~20 MB（文档自注"来自不同构建条件的近似参考，非验证过的最小值"）。发布构建建议用仓库自带的 `release-opt` profile（lto + 单 codegen-unit + strip）。CI 方面仓库用 GitHub Actions（README 的 test 状态徽章指向 test.yml workflow）。Web 分发按 0.13 约定挂到 `#iced` 容器（#2342）。
+交叉编译是官方投入过的点：`Cross.toml` 配置了 `aarch64-unknown-linux-gnu` 与 `armv7-unknown-linux-gnueabihf` 两个目标，镜像为 ghcr.io/iced-rs/aarch64 与 ghcr.io/armv7；更早的 0.4.0 CHANGELOG 记录了为树莓派优化的 OpenGL 兼容（OpenGL 3.0+/GLES 2.0+）与官方 aarch64/armv7 Docker 镜像。体积方面没有官方数字，唯一可比口径来自 GPUI Kit 对比文档（该方立场见第十六章）：iced Hello World 约 **~11 MB**，egui 约 ~5 MB，Qt 约 ~20 MB（文档自注"来自不同构建条件的近似参考，非验证过的最小值"）。发布构建建议用仓库自带的 `release-opt` profile（lto + 单 codegen-unit + strip）。CI 方面仓库用 GitHub Actions（README 的 test 状态徽章指向 test.yml workflow）。Web 分发按 0.13 约定挂到 `#iced` 容器（#2342）。`Cross.toml` 全文只有两个目标段，各指定一个 ghcr.io/iced-rs 镜像并设 `xargo = false`；`[[bench]]` 两个条目都 `harness = false` 且 `required-features = ["canvas"]`。文档滞后不止 README 一处：`examples/README.md` 末尾的链接定义仍指向 `../native` 与一个独立的 iced_web 仓库，而克隆里没有 `native/` 目录。
 
 ## 性能
 
@@ -273,6 +292,8 @@ for message in ui.into_messages() {
 - 响应式渲染（0.14 #2662）：只有控件请求才重绘，另有 `unconditional-rendering` 特性可退回旧模式；column/row 图元剔除（#2611）；
 - 文本与图像缓存：glyphon 管线复用（0.13 #2430）、图像图集驱逐策略放宽（0.13 #2403）、并发图像解码上传（0.14 #3092）、subpixel glyph 定位（0.10 #1921）；
 - 默认功耗偏好 HighPerformance（0.14 #2813）与 `vsync` 开关（#2837）。
+
+仓库自带的 criterion 基准只量渲染器本身：`benches/wgpu.rs` 向 wgpu 请求高性能偏好、不绑定任何表面的适配器，跑四组场景各分轻重两档（canvas 画 10 个与 1,000 个对象、layered text、dynamic text、advanced shaping）；`benches/cpu.rs` 用软件渲染器量文本与组合界面的绘制。仓库里没有这些基准的读数（本次未在 README、CHANGELOG、docs 中找到），要用得自己在目标机器上跑。
 
 第三方唯一可比口径仍是 GPUI Kit 对比文档：它明确拒绝给帧率排名（"no shared workload, hardware, or presentation measurement backs a cross-framework FPS figure"）。我的判断是：iced 的性能特征与 egui 同属 wgpu 自绘阵营，架构上的增量渲染、图元缓存与并发解码都是成熟设计；但"响应式渲染"是 0.14 才落地的新机制，缺少公开数据佐证收益，选型时建议对自己的工作负载实测（仓库 criterion 基准 benches/ 可作起点）。
 
@@ -318,7 +339,7 @@ for message in ui.into_messages() {
 | 0.14.0 | 2025-12-07 | 响应式渲染、时间旅行、IME、热重载、E2E、table/grid |
 | （master） | 0.15.0-dev | vello_cpu CPU 渲染器、wgpu 30 |
 
-API 稳定性政策： adhere to Semantic Versioning（CHANGELOG 头部声明），但在 0.x 时代每个 minor 都是破坏性边界；`examples/README.md` 开头警告"Iced moves fast and the `master` branch can contain breaking changes!"并维护 `latest` 分支供跟随发布版。典型破坏规模可从版本史读出：0.5 完全替换旧控件 API、0.13 换掉 Command→Task 与 Application trait、0.14 改变 `Widget::update` 签名（#2781）并引入可变控件方法（#3038）。1.0 没有 ETA：ROADMAP.md 只指向外部图形路线图，README 与 lib.rs 双重声明 experimental。对使用者的现实含义：锁小版本、跟着 `latest` 分支迁移，或用 libcosmic 这类稳定封装层。
+API 稳定性政策： adhere to Semantic Versioning（CHANGELOG 头部声明），但在 0.x 时代每个 minor 都是破坏性边界；`examples/README.md` 开头警告"Iced moves fast and the `master` branch can contain breaking changes!"并维护 `latest` 分支供跟随发布版。典型破坏规模可从版本史读出：0.5 完全替换旧控件 API、0.13 换掉 Command→Task 与 Application trait、0.14 改变 `Widget::update` 签名（#2781）并引入可变控件方法（#3038）。1.0 没有 ETA：ROADMAP.md 只指向外部图形路线图，README 与 lib.rs 双重声明 experimental。CHANGELOG 的政策也说明主干变化不会及时落到文件里，头部一句是 "This file does not track [unreleased changes][Unreleased]."——所以 0.14.0 之后主干上的改动（比如 CPU 渲染器换成了 vello_cpu）要读源码与提交记录才能知道。对使用者的现实含义：锁小版本、跟着 `latest` 分支迁移，或用 libcosmic 这类稳定封装层。
 
 ## 与相关框架的对比
 
@@ -408,6 +429,8 @@ fn view(counter: &Counter) -> impl Widget<Message> {
 
 1. iced.rs 站点在本次采集环境超时不可达，无法核实官网是否提供 llms.txt 或 AI 技能包；iced_webview crate 的现状（GPUI Kit 文档称针对 0.13）未能在本地核实代码。
 2. vel­lo_cpu 切换的确切提交区间：CHANGELOG 尚无 0.15 条目，切换证据来自 Cargo.toml 默认特性、workspace 成员、目录结构与 2026-11-19 的提交消息，发布版 0.14.0 本身仍是 tiny-skia——"master 已切、release 未切"是稳妥表述。
-3. 内置主题变体总数：`core/src/theme.rs` 枚举本次读到 17 个命名变体（至 KanagawaLotus 行），docs.rs 0.14 口径为 22（GPUI Kit 文档引用），未逐一清点至枚举末尾，故正文写"约 22 个"并注明口径。
+3. 内置主题变体总数：初稿只读到 17 个命名变体、按 docs.rs 0.14 的口径写"约 22 个"；2026-12-05 在 `core/src/theme.rs` 的 `Theme` 枚举逐一清点，恰为 22 个命名变体加 `Custom`，正文已改为确定数。
 4. mygo/Asuka/NSH/NSGo 的 star 数、版本节奏等元数据无本地 API 数据，正文对比表中相关单元格标"未核实"；`registries/nsh.json` 是同名命令行 shell crate，与 Native Shell 无关，已避免误用。
 5. 二进制体积 ~11 MB 等数字来自 GPUI Kit 对比文档的第三方转述（其自注为近似参考值），非实测。
+
+**2026-12-05 增补**：本篇初稿按纯汉字计不足 1 万，2026-12-05 补写了 `Widget` 与 `Program` 两个 trait 的契约、内置订阅与任务清单、窗口设置字段、三种入口与特性表、十余个控件的文档自述、`Simulator`/`Emulator`/选择器与端到端指令格式、调试度量、`Cross.toml` 与基准声明、CHANGELOG 的政策（其余内容仍是 2026-11-25 的调研，头条数字没有重新采集）。补写内容回源到 2026-11-25 之前 master 的最后一个提交（`98bd48fe011efc0ec5819fee0fa7673a7169ff11`，2026-11-19 12:06 UTC，与初稿记录的最近推送一致）的仓库归档，逐字引文经脚本核对；新增出处在 `core/src/widget.rs`、`core/src/window/settings.rs`、`program/src/lib.rs` 与 `program/src/preset.rs`、`runtime/src/` 各模块、`futures/src/event.rs` 与 `keyboard.rs`、`selector/src/`、`test/src/`、`widget/src/` 各控件、`debug/src/lib.rs`、`benches/cpu.rs` 与 `benches/wgpu.rs`、`src/` 各入口模块、根 `Cargo.toml` 的特性表、`Cross.toml`、`CHANGELOG.md`、`examples/README.md`。补写时订正两处：其一，初稿称 iced 没有官方快照测试设施，实际 `iced_test` 自带，且发布版 0.14.0 已有（按标签取源码核对）；其二，`component` 控件文档的一句引语初稿是转述，已改回原文。另把内置主题数从"约 22"改为逐一清点的确定数。
